@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v6.1 (Option A: Fast Poll + 2Captcha + Full Page Screenshots)
+Estonian MFA booking monitor - v6.2 (Silent Polling: Alerts Only on Booking or Failure)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -13,7 +13,7 @@ AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
-NOTE_TEXT = os.environ.get("NOTE_TEXT", "Estonia D Visa - Employment with JTK POWER FINMEC ESTONIA AS (Reg. Code: 10102919) through HANSA WORKER OÜ.")  # <-- Update your New Delhi note here
+NOTE_TEXT = os.environ.get("NOTE_TEXT", "Estonia D Visa - Employment with JTK POWER FINMEC ESTONIA AS (Reg. Code: 10102919) through HANSA WORKER OÜ.")
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
@@ -215,7 +215,6 @@ def autofill_flow(page, service_label):
         click_next(page, "next page")
         page.wait_for_timeout(2000)
 
-        # Verify page advanced to page 2 (checking for inputs)
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
             try:
@@ -334,7 +333,7 @@ def main():
         notify("TEST: the bot can post here.")
 
     start = time.time()
-    last_key, last_alert, load_fails, booked = None, 0.0, 0, False
+    last_alert, load_fails, booked = 0.0, 0, False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -347,6 +346,8 @@ def main():
                     load_fails += 1
                     print("site did not load, fail count", load_fails)
                     snap(page, "load_failed")
+                    if load_fails == 5 or (load_fails > 5 and load_fails % 20 == 0):
+                        notify(f"FAILURE: {CITY} booking site failed to load ({load_fails} consecutive times).")
                 else:
                     load_fails = 0
                     services = get_services(page, CITY)
@@ -356,33 +357,30 @@ def main():
                     if TEST_MODE:
                         notify(f"TEST: {CITY} services right now: {services or 'none'}")
                     elif services:
-                        key = tuple(sorted(services))
-                        if key != last_key or time.time() - last_alert > REALERT:
-                            notify(f"Estonia {CITY}: booking options appeared: "
-                                   + ", ".join(services) + f"\nBook now: {URL}")
-                            last_key, last_alert = key, time.time()
+                        match = next((s for s in services if SERVICE_MATCH.lower() in s.lower()), None)
+                        if not match:
+                            # Silently ignore unrelated services (e.g., "Pick-up of e-resident's digital ID")
+                            pass
+                        elif time.time() - last_alert > REALERT:
+                            last_alert = time.time()
                             if AUTOFILL:
-                                match = next((s for s in services
-                                              if SERVICE_MATCH.lower() in s.lower()), None)
-                                if not match:
-                                    notify(f"Slots exist but none match '{SERVICE_MATCH}'.")
-                                else:
+                                try:
+                                    if autofill_flow(page, match):
+                                        booked = True
+                                        open(f"{OUT}/booked.flag", "w").write("1")
+                                    else:
+                                        notify(f"FAILURE: '{match}' appeared for {CITY}, but auto-fill/CAPTCHA failed. Book manually: {URL}")
+                                except Exception as e:
+                                    snap(page, "autofill_error")
                                     try:
-                                        if autofill_flow(page, match):
-                                            booked = True
-                                            open(f"{OUT}/booked.flag", "w").write("1")
-                                        else:
-                                            notify("Auto-fill stopped (2Captcha failed). Book manually.")
-                                    except Exception as e:
-                                        snap(page, "autofill_error")
-                                        try:
-                                            with open(f"{OUT}/autofill_error.png", "rb") as f:
-                                                send_photo(f.read(), f"Auto-fill error: {e}")
-                                        except Exception:
-                                            pass
-                                        notify(f"Auto-fill error: {e}\nBook manually: {URL}")
+                                        with open(f"{OUT}/autofill_error.png", "rb") as f:
+                                            send_photo(f.read(), f"Auto-fill error: {e}")
+                                    except Exception:
+                                        pass
+                                    notify(f"FAILURE: Auto-fill error on '{match}' ({CITY}): {e}\nBook manually: {URL}")
+                            else:
+                                notify(f"ALERT: '{match}' slot appeared for {CITY} (AUTOFILL is OFF). Book manually: {URL}")
                     else:
-                        last_key = None
                         if DRY_RUN:
                             notify(f"REHEARSAL: no services open for {CITY} right now.")
             except Exception as e:
